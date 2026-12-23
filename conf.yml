@@ -1,9 +1,9 @@
 info:
   name: "Modpack Installer"
   identifier: "modpackinstaller"
-  description: "Search, install, and update Modrinth Minecraft modpacks directly from your server panel."
+  description: "Search, install, and update Modrinth and CurseForge Minecraft modpacks directly from your server panel."
   flags: ""
-  version: "1.0.0"
+  version: "1.1.0"
   target: "beta-2025-09"
   author: "Spidermint"
   icon: ""
@@ -11,7 +11,7 @@ info:
 
 admin:
   view: "admin/view.blade.php"
-  controller: ""
+  controller: "admin/controller.php"
   css: ""
   wrapper: ""
 

@@ -16,8 +16,22 @@ class ModpackController extends Controller
 
     public function __construct(
         private ModrinthService $modrinth,
+        private CurseForgeService $curseforge,
         private DaemonFileRepository $fileRepository
     ) {
+    }
+
+    /**
+     * GET /api/client/extensions/modpackinstaller/providers
+     */
+    public function providers(): JsonResponse
+    {
+        return response()->json([
+            'providers' => [
+                'modrinth' => true,
+                'curseforge' => $this->curseforge->isConfigured(),
+            ],
+        ]);
     }
 
     /**
@@ -25,15 +39,44 @@ class ModpackController extends Controller
      */
     public function search(Request $request): JsonResponse
     {
+        $source = strtolower((string) $request->query('source', 'modrinth'));
+        $query = (string) $request->query('query', '');
+        $loader = (string) $request->query('loader', '');
+        $mcVersion = (string) $request->query('mc_version', '');
+        $sort = (string) $request->query('sort', 'downloads');
+        $offset = (int) $request->query('offset', 0);
+        $limit = (int) $request->query('limit', 18);
+
         try {
+            if ($source === 'curseforge') {
+                $result = $this->curseforge->searchModpacks(
+                    $query,
+                    $loader,
+                    $mcVersion,
+                    $sort,
+                    $offset,
+                    $limit
+                );
+
+                return response()->json($result);
+            }
+
             $result = $this->modrinth->searchModpacks(
-                (string) $request->query('query', ''),
-                (string) $request->query('loader', ''),
-                (string) $request->query('mc_version', ''),
-                (string) $request->query('sort', 'downloads'),
-                (int) $request->query('offset', 0),
-                (int) $request->query('limit', 18)
+                $query,
+                $loader,
+                $mcVersion,
+                $sort,
+                $offset,
+                $limit
             );
+
+            $result['hits'] = array_map(static function (array $hit): array {
+                $hit['source'] = 'modrinth';
+                $slug = $hit['slug'] ?? $hit['project_id'] ?? '';
+                $hit['website_url'] = $slug !== '' ? 'https://modrinth.com/modpack/' . $slug : null;
+
+                return $hit;
+            }, $result['hits'] ?? []);
 
             return response()->json($result);
         } catch (Throwable $e) {
@@ -46,12 +89,22 @@ class ModpackController extends Controller
      */
     public function versions(Request $request, string $projectId): JsonResponse
     {
+        $source = strtolower((string) $request->query('source', 'modrinth'));
+        $loader = (string) $request->query('loader', '');
+        $mcVersion = (string) $request->query('mc_version', '');
+
         try {
-            $versions = $this->modrinth->getProjectVersions(
-                $projectId,
-                (string) $request->query('loader', ''),
-                (string) $request->query('mc_version', '')
-            );
+            if ($source === 'curseforge') {
+                $files = $this->curseforge->getProjectFiles($projectId, $loader, $mcVersion);
+                $formatted = array_map(
+                    static fn (array $f): array => CurseForgeService::formatVersion($f),
+                    $files
+                );
+
+                return response()->json(['versions' => $formatted]);
+            }
+
+            $versions = $this->modrinth->getProjectVersions($projectId, $loader, $mcVersion);
 
             $formatted = array_map(static function (array $v): array {
                 $primaryFile = null;
@@ -65,6 +118,8 @@ class ModpackController extends Controller
                     $primaryFile = $v['files'][0];
                 }
 
+                $hasMrpack = $primaryFile !== null && str_ends_with(strtolower($primaryFile['filename'] ?? ''), '.mrpack');
+
                 return [
                     'id' => $v['id'],
                     'name' => $v['name'] ?? $v['version_number'],
@@ -75,7 +130,9 @@ class ModpackController extends Controller
                     'date_published' => $v['date_published'] ?? null,
                     'changelog' => $v['changelog'] ?? '',
                     'file_size' => $primaryFile['size'] ?? 0,
-                    'has_mrpack' => $primaryFile !== null && str_ends_with(strtolower($primaryFile['filename'] ?? ''), '.mrpack'),
+                    'has_mrpack' => $hasMrpack,
+                    'installable' => $hasMrpack,
+                    'has_server_pack' => false,
                 ];
             }, $versions);
 
@@ -101,32 +158,59 @@ class ModpackController extends Controller
             if (!is_array($installed) || empty($installed['project_id'])) {
                 return response()->json(['installed' => null, 'update_available' => null]);
             }
+            if (empty($installed['source'])) {
+                $installed['source'] = 'modrinth';
+            }
         } catch (Throwable $e) {
             return response()->json(['installed' => null, 'update_available' => null]);
         }
 
         $updateAvailable = null;
         try {
-            $versions = $this->modrinth->getProjectVersions(
-                $installed['project_id'],
-                $installed['loader'] ?? ''
-            );
+            if ($installed['source'] === 'curseforge') {
+                if ($this->curseforge->isConfigured()) {
+                    $files = $this->curseforge->getProjectFiles(
+                        (string) $installed['project_id'],
+                        (string) ($installed['loader'] ?? ''),
+                        '',
+                        5
+                    );
+                    if (!empty($files)) {
+                        $latest = CurseForgeService::formatVersion($files[0]);
+                        if ($latest['id'] !== (string) ($installed['version_id'] ?? '')) {
+                            $updateAvailable = [
+                                'id' => $latest['id'],
+                                'name' => $latest['name'],
+                                'version_number' => $latest['version_number'],
+                                'game_versions' => $latest['game_versions'],
+                                'loaders' => $latest['loaders'],
+                                'date_published' => $latest['date_published'],
+                            ];
+                        }
+                    }
+                }
+            } else {
+                $versions = $this->modrinth->getProjectVersions(
+                    (string) $installed['project_id'],
+                    (string) ($installed['loader'] ?? '')
+                );
 
-            if (!empty($versions)) {
-                $latest = $versions[0];
-                if (($latest['id'] ?? '') !== ($installed['version_id'] ?? '')) {
-                    $updateAvailable = [
-                        'id' => $latest['id'],
-                        'name' => $latest['name'] ?? $latest['version_number'],
-                        'version_number' => $latest['version_number'] ?? $latest['id'],
-                        'game_versions' => $latest['game_versions'] ?? [],
-                        'loaders' => $latest['loaders'] ?? [],
-                        'date_published' => $latest['date_published'] ?? null,
-                    ];
+                if (!empty($versions)) {
+                    $latest = $versions[0];
+                    if (($latest['id'] ?? '') !== ($installed['version_id'] ?? '')) {
+                        $updateAvailable = [
+                            'id' => $latest['id'],
+                            'name' => $latest['name'] ?? $latest['version_number'],
+                            'version_number' => $latest['version_number'] ?? $latest['id'],
+                            'game_versions' => $latest['game_versions'] ?? [],
+                            'loaders' => $latest['loaders'] ?? [],
+                            'date_published' => $latest['date_published'] ?? null,
+                        ];
+                    }
                 }
             }
         } catch (Throwable $e) {
-            // Ignore Modrinth lookup failures when checking for updates
+            // Ignore upstream lookup failures when checking for updates
         }
 
         return response()->json([
@@ -162,10 +246,18 @@ class ModpackController extends Controller
         }
 
         $validated = $request->validate([
+            'source' => 'sometimes|string|in:modrinth,curseforge',
             'project_id' => 'required|string|max:64',
             'version_id' => 'required|string|max:64',
             'wipe_mods' => 'sometimes|boolean',
         ]);
+
+        $source = strtolower((string) ($validated['source'] ?? 'modrinth'));
+        if ($source === 'curseforge' && !$this->curseforge->isConfigured()) {
+            return response()->json([
+                'error' => 'CurseForge API key is not configured. Add it in Admin -> Extensions -> Modpack Installer.',
+            ], 400);
+        }
 
         $wipeMods = (bool) ($validated['wipe_mods'] ?? false);
 
@@ -174,6 +266,7 @@ class ModpackController extends Controller
             'stage' => 'queued',
             'message' => 'Queued modpack installation...',
             'progress' => 2,
+            'source' => $source,
             'project_id' => $validated['project_id'],
             'version_id' => $validated['version_id'],
             'updated_at' => now()->toIso8601String(),
@@ -190,7 +283,8 @@ class ModpackController extends Controller
             $server->uuid,
             $validated['project_id'],
             $validated['version_id'],
-            $wipeMods
+            $wipeMods,
+            $source
         );
 
         return response()->json([

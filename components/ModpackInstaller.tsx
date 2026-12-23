@@ -6,17 +6,26 @@ import Spinner from '@/components/elements/Spinner';
 
 const API_BASE = '/api/client/extensions/modpackinstaller';
 
+type ModpackSource = 'modrinth' | 'curseforge';
+
+interface ProviderAvailability {
+    modrinth: boolean;
+    curseforge: boolean;
+}
+
 interface ModpackHit {
+    source?: ModpackSource;
     project_id: string;
     slug: string;
     title: string;
     description: string;
     author: string;
-    icon_url?: string;
+    icon_url?: string | null;
     downloads: number;
     categories: string[];
     versions: string[];
     date_modified: string;
+    website_url?: string | null;
 }
 
 interface ModpackVersion {
@@ -29,14 +38,18 @@ interface ModpackVersion {
     date_published: string | null;
     changelog: string;
     file_size: number;
-    has_mrpack: boolean;
+    has_mrpack?: boolean;
+    installable?: boolean;
+    has_server_pack?: boolean;
 }
 
 interface InstalledModpack {
+    source?: ModpackSource;
     project_id: string;
     project_slug: string;
     project_title: string;
     icon_url?: string | null;
+    website_url?: string | null;
     version_id: string;
     version_number: string;
     mc_version: string;
@@ -62,10 +75,12 @@ interface InstallSummary {
     overrides_written: number;
     wiped_directories: string[];
     failed_files: string[];
+    restricted_files?: string[];
 }
 
 interface JobStatus {
     state: 'running' | 'completed' | 'failed';
+    source?: ModpackSource;
     stage?: string;
     message: string;
     progress: number;
@@ -97,7 +112,7 @@ const MC_VERSIONS = [
 
 const SORTS = [
     { value: 'downloads', label: 'Most Downloads' },
-    { value: 'relevance', label: 'Relevance' },
+    { value: 'relevance', label: 'Relevance / Popularity' },
     { value: 'updated', label: 'Recently Updated' },
     { value: 'newest', label: 'Newest' },
 ];
@@ -124,8 +139,17 @@ const extractLoaders = (categories: string[]): string[] => {
     return categories.filter((c) => known.includes(c.toLowerCase()));
 };
 
+const sourceLabel = (src?: ModpackSource): string => (src === 'curseforge' ? 'CurseForge' : 'Modrinth');
+
 const ModpackInstaller: React.FC = () => {
     const serverUuid = ServerContext.useStoreState((state) => state.server.data?.uuid || '');
+
+    // Provider availability
+    const [providers, setProviders] = useState<ProviderAvailability>({
+        modrinth: true,
+        curseforge: false,
+    });
+    const [source, setSource] = useState<ModpackSource>('modrinth');
 
     // Installed modpack + update check state
     const [installed, setInstalled] = useState<InstalledModpack | null>(null);
@@ -159,6 +183,19 @@ const ModpackInstaller: React.FC = () => {
         summary: InstallSummary;
     } | null>(null);
 
+    useEffect(() => {
+        http.get(`${API_BASE}/providers`)
+            .then(({ data }) => {
+                if (data?.providers) {
+                    setProviders({
+                        modrinth: Boolean(data.providers.modrinth ?? true),
+                        curseforge: Boolean(data.providers.curseforge ?? false),
+                    });
+                }
+            })
+            .catch(() => undefined);
+    }, []);
+
     const fetchInstalled = useCallback(async () => {
         if (!serverUuid) return;
         setCheckingInstalled(true);
@@ -176,11 +213,19 @@ const ModpackInstaller: React.FC = () => {
 
     const fetchSearch = useCallback(
         async (targetPage: number) => {
+            if (source === 'curseforge' && !providers.curseforge) {
+                setResults([]);
+                setTotalHits(0);
+                setSearching(false);
+                setSearchError(null);
+                return;
+            }
             setSearching(true);
             setSearchError(null);
             try {
                 const { data } = await http.get(`${API_BASE}/search`, {
                     params: {
+                        source,
                         query,
                         loader,
                         mc_version: mcVersion,
@@ -192,12 +237,12 @@ const ModpackInstaller: React.FC = () => {
                 setResults(data.hits || []);
                 setTotalHits(data.total_hits || 0);
             } catch (err: any) {
-                setSearchError(err?.response?.data?.error || 'Failed to search Modrinth.');
+                setSearchError(err?.response?.data?.error || `Failed to search ${sourceLabel(source)}.`);
             } finally {
                 setSearching(false);
             }
         },
-        [query, loader, mcVersion, sort]
+        [source, providers.curseforge, query, loader, mcVersion, sort]
     );
 
     useEffect(() => {
@@ -250,10 +295,11 @@ const ModpackInstaller: React.FC = () => {
             fetchSearch(0);
         }, 250);
         return () => clearTimeout(timer);
-    }, [query, loader, mcVersion, sort, fetchSearch]);
+    }, [source, query, loader, mcVersion, sort, fetchSearch]);
 
     const openVersionModal = async (pack: ModpackHit) => {
-        setSelectedPack(pack);
+        const packSource: ModpackSource = pack.source || source;
+        setSelectedPack({ ...pack, source: packSource });
         setVersions([]);
         setSelectedVersionId('');
         setInstallError(null);
@@ -261,11 +307,14 @@ const ModpackInstaller: React.FC = () => {
         try {
             const { data } = await http.get(`${API_BASE}/project/${pack.project_id}/versions`, {
                 params: {
+                    source: packSource,
                     loader: loader || undefined,
                     mc_version: mcVersion || undefined,
                 },
             });
-            const list: ModpackVersion[] = (data.versions || []).filter((v: ModpackVersion) => v.has_mrpack);
+            const list: ModpackVersion[] = (data.versions || []).filter(
+                (v: ModpackVersion) => v.installable ?? v.has_mrpack ?? true
+            );
             setVersions(list);
             if (list.length > 0) {
                 setSelectedVersionId(list[0].id);
@@ -277,19 +326,26 @@ const ModpackInstaller: React.FC = () => {
         }
     };
 
-    const runInstall = async (projectId: string, versionId: string, shouldWipe: boolean) => {
+    const runInstall = async (
+        projectId: string,
+        versionId: string,
+        shouldWipe: boolean,
+        packSource: ModpackSource
+    ) => {
         if (!serverUuid) return;
         setInstalling(true);
         setInstallError(null);
         setInstallSuccess(null);
         setJobStatus({
             state: 'running',
+            source: packSource,
             stage: 'queued',
             message: 'Starting modpack installation...',
             progress: 2,
         });
         try {
             const { data } = await http.post(`${API_BASE}/servers/${serverUuid}/install`, {
+                source: packSource,
                 project_id: projectId,
                 version_id: versionId,
                 wipe_mods: shouldWipe,
@@ -343,10 +399,21 @@ const ModpackInstaller: React.FC = () => {
                                     <div className={'text-sm text-neutral-300'}>Checking server...</div>
                                 ) : installed ? (
                                     <div>
-                                        <div className={'text-base font-semibold text-neutral-100'}>
-                                            {installed.project_title}{' '}
+                                        <div className={'flex items-center gap-2 flex-wrap'}>
+                                            <span className={'text-base font-semibold text-neutral-100'}>
+                                                {installed.project_title}
+                                            </span>
                                             <span className={'text-xs font-normal text-neutral-400'}>
-                                                v{installed.version_number}
+                                                {installed.version_number}
+                                            </span>
+                                            <span
+                                                className={
+                                                    installed.source === 'curseforge'
+                                                        ? 'px-1.5 py-0.5 text-[10px] rounded bg-orange-800/80 text-orange-100 font-semibold'
+                                                        : 'px-1.5 py-0.5 text-[10px] rounded bg-emerald-800/80 text-emerald-100 font-semibold'
+                                                }
+                                            >
+                                                {sourceLabel(installed.source)}
                                             </span>
                                         </div>
                                         <div className={'text-xs text-neutral-400 mt-0.5'}>
@@ -354,11 +421,25 @@ const ModpackInstaller: React.FC = () => {
                                             <span className={'capitalize'}>{installed.loader}</span>
                                             {installed.loader_version ? ` ${installed.loader_version}` : ''} &bull;
                                             Installed {formatDate(installed.installed_at)}
+                                            {installed.website_url && (
+                                                <>
+                                                    {' '}
+                                                    &bull;{' '}
+                                                    <a
+                                                        href={installed.website_url}
+                                                        target={'_blank'}
+                                                        rel={'noopener noreferrer'}
+                                                        className={'text-blue-400 hover:underline'}
+                                                    >
+                                                        View Page
+                                                    </a>
+                                                </>
+                                            )}
                                         </div>
                                     </div>
                                 ) : (
                                     <div className={'text-sm text-neutral-300'}>
-                                        No Modrinth modpack tracked on this server yet.
+                                        No modpack tracked on this server yet.
                                     </div>
                                 )}
                             </div>
@@ -369,14 +450,21 @@ const ModpackInstaller: React.FC = () => {
                                 <button
                                     type={'button'}
                                     disabled={installing}
-                                    onClick={() => runInstall(installed.project_id, updateAvailable.id, true)}
+                                    onClick={() =>
+                                        runInstall(
+                                            installed.project_id,
+                                            updateAvailable.id,
+                                            true,
+                                            installed.source || 'modrinth'
+                                        )
+                                    }
                                     className={
                                         'px-3 py-2 rounded bg-green-600 hover:bg-green-500 disabled:opacity-50 text-white text-xs font-semibold transition-colors'
                                     }
                                 >
                                     {installing
                                         ? 'Updating...'
-                                        : `Update to v${updateAvailable.version_number}`}
+                                        : `Update to ${updateAvailable.version_number}`}
                                 </button>
                             )}
                             <button
@@ -413,11 +501,11 @@ const ModpackInstaller: React.FC = () => {
                 {installSuccess && (
                     <div className={'bg-green-900/40 border border-green-700 rounded-lg p-4 text-sm text-green-100'}>
                         <div className={'font-semibold text-base'}>
-                            Installed {installSuccess.installed.project_title} (v
+                            Installed {installSuccess.installed.project_title} (
                             {installSuccess.installed.version_number})
                         </div>
                         <p className={'mt-1 text-green-200'}>
-                            Queued <strong>{installSuccess.summary.files_pulled}</strong> server mod files on Wings (
+                            Installed <strong>{installSuccess.summary.files_pulled}</strong> server mod files (
                             {installSuccess.summary.files_skipped_client_only} client-only skipped) and wrote{' '}
                             <strong>{installSuccess.summary.overrides_written}</strong> config/override files.
                             {installSuccess.summary.wiped_directories.length > 0 && (
@@ -433,8 +521,18 @@ const ModpackInstaller: React.FC = () => {
                                     ? ` ${installSuccess.installed.loader_version}`
                                     : ''}
                             </strong>
-                            . Give Wings a few seconds to finish pulling jars, then restart your server.
+                            . Make sure your server Startup variables match, then restart your server.
                         </p>
+                        {installSuccess.summary.restricted_files &&
+                            installSuccess.summary.restricted_files.length > 0 && (
+                                <p className={'mt-2 text-xs text-orange-200'}>
+                                    <strong>{installSuccess.summary.restricted_files.length}</strong> mod(s) opted out
+                                    of CurseForge 3rd-party API distribution and must be uploaded manually to{' '}
+                                    <code>mods/</code>:{' '}
+                                    {installSuccess.summary.restricted_files.slice(0, 6).join(', ')}
+                                    {installSuccess.summary.restricted_files.length > 6 ? '...' : ''}
+                                </p>
+                            )}
                         {installSuccess.summary.failed_files.length > 0 && (
                             <p className={'mt-1 text-xs text-yellow-300'}>
                                 Failed to pull {installSuccess.summary.failed_files.length} file(s):{' '}
@@ -450,14 +548,47 @@ const ModpackInstaller: React.FC = () => {
                     </div>
                 )}
 
-                {/* Search & Filters */}
-                <div className={'bg-neutral-800 border border-neutral-700 rounded-lg p-4'}>
+                {/* Source Tabs + Search & Filters */}
+                <div className={'bg-neutral-800 border border-neutral-700 rounded-lg p-4 space-y-3'}>
+                    <div className={'flex flex-wrap items-center justify-between gap-2'}>
+                        <div className={'inline-flex rounded-md bg-neutral-900 p-1 border border-neutral-700'}>
+                            <button
+                                type={'button'}
+                                onClick={() => setSource('modrinth')}
+                                className={
+                                    source === 'modrinth'
+                                        ? 'px-3 py-1.5 rounded text-xs font-semibold bg-emerald-600 text-white transition-colors'
+                                        : 'px-3 py-1.5 rounded text-xs font-medium text-neutral-300 hover:text-white transition-colors'
+                                }
+                            >
+                                Modrinth
+                            </button>
+                            <button
+                                type={'button'}
+                                onClick={() => setSource('curseforge')}
+                                className={
+                                    source === 'curseforge'
+                                        ? 'px-3 py-1.5 rounded text-xs font-semibold bg-orange-600 text-white transition-colors'
+                                        : 'px-3 py-1.5 rounded text-xs font-medium text-neutral-300 hover:text-white transition-colors'
+                                }
+                            >
+                                CurseForge
+                                {!providers.curseforge && (
+                                    <span className={'ml-1.5 text-[10px] opacity-80'}>(API Key Needed)</span>
+                                )}
+                            </button>
+                        </div>
+                        <span className={'text-xs text-neutral-400'}>
+                            Browsing <strong>{sourceLabel(source)}</strong> modpacks
+                        </span>
+                    </div>
+
                     <div className={'grid grid-cols-1 md:grid-cols-4 gap-3'}>
                         <input
                             type={'text'}
                             value={query}
                             onChange={(e) => setQuery(e.target.value)}
-                            placeholder={'Search Modrinth modpacks...'}
+                            placeholder={`Search ${sourceLabel(source)} modpacks...`}
                             className={
                                 'w-full px-3 py-2 rounded bg-neutral-900 border border-neutral-600 text-neutral-100 text-sm focus:outline-none focus:border-blue-500'
                             }
@@ -505,6 +636,18 @@ const ModpackInstaller: React.FC = () => {
                     </div>
                 </div>
 
+                {/* CurseForge Not Configured Notice */}
+                {source === 'curseforge' && !providers.curseforge && (
+                    <div className={'bg-orange-900/30 border border-orange-700 rounded-lg p-4 text-sm text-orange-100'}>
+                        <div className={'font-semibold'}>CurseForge API key not configured</div>
+                        <p className={'mt-1 text-xs text-orange-200'}>
+                            Ask a panel administrator to add a CurseForge API key in{' '}
+                            <strong>Admin &rarr; Extensions &rarr; Modpack Installer</strong> (or set{' '}
+                            <code>CURSEFORGE_API_KEY</code> in the panel container environment).
+                        </p>
+                    </div>
+                )}
+
                 {/* Results Grid */}
                 {searchError && (
                     <div className={'bg-red-900/40 border border-red-700 rounded-lg p-3 text-sm text-red-200'}>
@@ -516,7 +659,7 @@ const ModpackInstaller: React.FC = () => {
                     <div className={'py-12 flex justify-center'}>
                         <Spinner size={'large'} />
                     </div>
-                ) : results.length === 0 ? (
+                ) : source === 'curseforge' && !providers.curseforge ? null : results.length === 0 ? (
                     <div className={'text-center py-12 text-neutral-400 text-sm'}>
                         No modpacks matched your filters.
                     </div>
@@ -524,10 +667,13 @@ const ModpackInstaller: React.FC = () => {
                     <div className={'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4'}>
                         {results.map((pack) => {
                             const packLoaders = extractLoaders(pack.categories || []);
-                            const isInstalledPack = installed?.project_id === pack.project_id;
+                            const packSource = pack.source || source;
+                            const isInstalledPack =
+                                installed?.project_id === pack.project_id &&
+                                (installed?.source || 'modrinth') === packSource;
                             return (
                                 <div
-                                    key={pack.project_id}
+                                    key={`${packSource}:${pack.project_id}`}
                                     className={
                                         'bg-neutral-800 border border-neutral-700 hover:border-neutral-500 rounded-lg p-4 flex flex-col justify-between transition-colors'
                                     }
@@ -538,7 +684,9 @@ const ModpackInstaller: React.FC = () => {
                                                 <img
                                                     src={pack.icon_url}
                                                     alt={pack.title}
-                                                    className={'w-12 h-12 rounded-md object-cover bg-neutral-700 flex-shrink-0'}
+                                                    className={
+                                                        'w-12 h-12 rounded-md object-cover bg-neutral-700 flex-shrink-0'
+                                                    }
                                                 />
                                             ) : (
                                                 <div
@@ -551,11 +699,7 @@ const ModpackInstaller: React.FC = () => {
                                             )}
                                             <div className={'min-w-0 flex-1'}>
                                                 <div className={'flex items-center gap-2'}>
-                                                    <h3
-                                                        className={
-                                                            'text-sm font-semibold text-neutral-100 truncate'
-                                                        }
-                                                    >
+                                                    <h3 className={'text-sm font-semibold text-neutral-100 truncate'}>
                                                         {pack.title}
                                                     </h3>
                                                     {isInstalledPack && (
@@ -578,8 +722,12 @@ const ModpackInstaller: React.FC = () => {
                                         </p>
                                     </div>
 
-                                    <div className={'mt-4 pt-3 border-t border-neutral-700 flex items-center justify-between gap-2'}>
-                                        <div className={'flex flex-wrap gap-1'}>
+                                    <div
+                                        className={
+                                            'mt-4 pt-3 border-t border-neutral-700 flex items-center justify-between gap-2'
+                                        }
+                                    >
+                                        <div className={'flex flex-wrap items-center gap-1'}>
                                             {packLoaders.map((l) => (
                                                 <span
                                                     key={l}
@@ -590,6 +738,16 @@ const ModpackInstaller: React.FC = () => {
                                                     {l}
                                                 </span>
                                             ))}
+                                            {pack.website_url && (
+                                                <a
+                                                    href={pack.website_url}
+                                                    target={'_blank'}
+                                                    rel={'noopener noreferrer'}
+                                                    className={'text-[11px] text-neutral-400 hover:text-blue-400 ml-1'}
+                                                >
+                                                    Page ↗
+                                                </a>
+                                            )}
                                         </div>
                                         <button
                                             type={'button'}
@@ -608,7 +766,7 @@ const ModpackInstaller: React.FC = () => {
                 )}
 
                 {/* Pagination */}
-                {totalHits > PAGE_SIZE && (
+                {totalHits > PAGE_SIZE && !(source === 'curseforge' && !providers.curseforge) && (
                     <div className={'flex items-center justify-between pt-2'}>
                         <button
                             type={'button'}
@@ -647,11 +805,7 @@ const ModpackInstaller: React.FC = () => {
 
             {/* Version Picker & Install Modal */}
             {selectedPack && (
-                <div
-                    className={
-                        'fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4'
-                    }
-                >
+                <div className={'fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4'}>
                     <div
                         className={
                             'bg-neutral-800 border border-neutral-600 rounded-lg max-w-lg w-full p-5 shadow-xl'
@@ -670,7 +824,23 @@ const ModpackInstaller: React.FC = () => {
                                     <h2 className={'text-base font-semibold text-neutral-100'}>
                                         Install {selectedPack.title}
                                     </h2>
-                                    <p className={'text-xs text-neutral-400'}>by {selectedPack.author}</p>
+                                    <p className={'text-xs text-neutral-400'}>
+                                        by {selectedPack.author} &bull; {sourceLabel(selectedPack.source)}
+                                        {selectedPack.website_url && (
+                                            <>
+                                                {' '}
+                                                &bull;{' '}
+                                                <a
+                                                    href={selectedPack.website_url}
+                                                    target={'_blank'}
+                                                    rel={'noopener noreferrer'}
+                                                    className={'text-blue-400 hover:underline'}
+                                                >
+                                                    View on {sourceLabel(selectedPack.source)} ↗
+                                                </a>
+                                            </>
+                                        )}
+                                    </p>
                                 </div>
                             </div>
                             <button
@@ -690,8 +860,8 @@ const ModpackInstaller: React.FC = () => {
                                 </div>
                             ) : versions.length === 0 ? (
                                 <div className={'text-sm text-yellow-300 py-4'}>
-                                    No installable <code>.mrpack</code> versions found for the current filters. Try
-                                    clearing your loader or MC version filter.
+                                    No installable versions found for the current filters. Try clearing your loader or
+                                    MC version filter.
                                 </div>
                             ) : (
                                 <>
@@ -709,8 +879,13 @@ const ModpackInstaller: React.FC = () => {
                                         >
                                             {versions.map((v) => (
                                                 <option key={v.id} value={v.id}>
-                                                    {v.version_number} &mdash; MC {v.game_versions.join(', ')} (
-                                                    {v.loaders.join(', ')}) [{v.version_type}]
+                                                    {v.version_number}
+                                                    {v.game_versions.length > 0
+                                                        ? ` — MC ${v.game_versions.join(', ')}`
+                                                        : ''}
+                                                    {v.loaders.length > 0 ? ` (${v.loaders.join(', ')})` : ''} [
+                                                    {v.version_type}]
+                                                    {v.has_server_pack ? ' [Server Pack]' : ''}
                                                 </option>
                                             ))}
                                         </select>
@@ -779,7 +954,12 @@ const ModpackInstaller: React.FC = () => {
                                     type={'button'}
                                     disabled={installing || !selectedVersionId}
                                     onClick={() =>
-                                        runInstall(selectedPack.project_id, selectedVersionId, wipeMods)
+                                        runInstall(
+                                            selectedPack.project_id,
+                                            selectedVersionId,
+                                            wipeMods,
+                                            selectedPack.source || source
+                                        )
                                     }
                                     className={
                                         'px-4 py-2 rounded bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-semibold'

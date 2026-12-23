@@ -3,6 +3,7 @@
 use Illuminate\Support\Facades\Route;
 use Pterodactyl\BlueprintFramework\Extensions\modpackinstaller\ModpackController;
 
+Route::get('/providers', [ModpackController::class, 'providers']);
 Route::get('/search', [ModpackController::class, 'search']);
 Route::get('/project/{projectId}/versions', [ModpackController::class, 'versions']);
 Route::get('/servers/{serverId}/installed', [ModpackController::class, 'installed']);
