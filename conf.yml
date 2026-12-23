@@ -1,0 +1,36 @@
+info:
+  name: "Modpack Installer"
+  identifier: "modpackinstaller"
+  description: "Search, install, and update Modrinth Minecraft modpacks directly from your server panel."
+  flags: ""
+  version: "1.0.0"
+  target: "beta-2025-09"
+  author: "Spidermint"
+  icon: ""
+  website: ""
+
+admin:
+  view: "admin/view.blade.php"
+  controller: ""
+  css: ""
+  wrapper: ""
+
+dashboard:
+  css: ""
+  wrapper: ""
+  components: "components"
+
+data:
+  directory: ""
+  public: ""
+
+requests:
+  views: ""
+  app: "app"
+  routers:
+    application: ""
+    client: "routers/client.php"
+    web: ""
+
+database:
+  migrations: ""

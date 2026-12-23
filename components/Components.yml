@@ -1,0 +1,3 @@
+Navigation:
+  Routes:
+    - { Name: 'Modpacks', Path: '/modpacks', Type: 'server', Component: 'ModpackInstaller', AdminOnly: 'false' }
